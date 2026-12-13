@@ -2625,21 +2625,32 @@ const DEAD_OFF = (DINO_FOOT - DINO_PAD) - DINO_H / 2;   // where the flipped-ove
 
 // Keyboard: which move keys are held down right now (WASD + arrow keys).
 const KEYS_DOWN = new Set();
-const KEY_SPEED = 720;                     // how fast the dinosaur moves with the keyboard (pixels per second)
-const JOY_SPEED = 720;                     // top speed with the on-screen joystick (phones and tablets)
-const JOY_R = 120;                         // size of the joystick ring
-const JOY_HOME = [180, 540];               // where the joystick waits when no finger is down
+const KEY_SPEED = 720;                     // how fast the dinosaur moves with keys and arrow buttons (pixels per second)
+// "KeyW" is the W key in every keyboard language; arrows use their normal names
+const keyName = e => /^Key[WASD]$/.test(e.code) ? e.code[3].toLowerCase() : e.key.toLowerCase();
+// the on-screen arrow buttons: up and down on the left, left and right on the right
+const PAD_R = 62;                          // button size (radius)
+const PAD_BUTTONS = [
+  { dir: "up", x: 96, y: 470, turn: 0 },
+  { dir: "down", x: 96, y: 610, turn: 2 },
+  { dir: "left", x: 1010, y: 520, turn: 3 },
+  { dir: "right", x: 1150, y: 520, turn: 1 },
+];
+const padAt = pos => {
+  const b = PAD_BUTTONS.find(b => Math.hypot(pos[0] - b.x, pos[1] - b.y) <= PAD_R + 8);
+  return b ? b.dir : null;
+};
 const keyHeld = (...names) => names.some(n => KEYS_DOWN.has(n));
 
 class Dino {
   constructor() { this.reset(); }
 
   reset() {
-    this.x = DINO_START_X + DINO_W / 2;     // centre of the picture
+    this.x = DINO_START_X + DINO_W / 2 + 180; // centre of the picture (clear of the arrow buttons)
     this.y = STAND_Y;                       // feet
     this.facing = 1;
     this.held = false;
-    this.stick = null;                      // joystick direction [x, y], each from -1 to 1
+    this.pad = new Set();                   // arrow buttons being pressed
     this.grab = [0, 0];
     this.speed = 0;
     this.vxs = 0;
@@ -2703,18 +2714,14 @@ class Dino {
     if (this.state === "alive") {
       const ox = this.x, oy = this.y;
       // keyboard: W/A/S/D or the arrow keys move the dinosaur
-      let kx = (keyHeld("d", "arrowright") ? 1 : 0) - (keyHeld("a", "arrowleft") ? 1 : 0);
-      let ky = (keyHeld("s", "arrowdown") ? 1 : 0) - (keyHeld("w", "arrowup") ? 1 : 0);
+      const on = (dir, ...keys) => this.pad.has(dir) || keyHeld(...keys);
+      let kx = (on("right", "d", "arrowright") ? 1 : 0) - (on("left", "a", "arrowleft") ? 1 : 0);
+      let ky = (on("down", "s", "arrowdown") ? 1 : 0) - (on("up", "w", "arrowup") ? 1 : 0);
       if (kx !== 0 || ky !== 0) {
         const len = Math.hypot(kx, ky);       // diagonal moves are not faster
         this.held = false;                    // the keyboard takes over from the mouse
         this.x = clamp(this.x + (kx / len) * KEY_SPEED * dt, 70, W - 70);
         this.y = clamp(this.y + (ky / len) * KEY_SPEED * dt, 190, H - 8);
-      }
-      // joystick: push a little to go slowly, push far to go fast
-      if (this.stick && kx === 0 && ky === 0) {
-        this.x = clamp(this.x + this.stick[0] * JOY_SPEED * dt, 70, W - 70);
-        this.y = clamp(this.y + this.stick[1] * JOY_SPEED * dt, 190, H - 8);
       }
       if (this.held) {
         const tx = clamp(mouse[0] - this.grab[0], 70, W - 70);
@@ -4193,7 +4200,7 @@ class Game {
     this.fadeBuf = makeCanvas(W, H);
     this.fadeCtx = this.fadeBuf.getContext("2d");
     this.t = 0;
-    this.joy = null;                       // the finger joystick (null = no finger down)
+    this.fingers = new Map();              // which arrow button each finger (or the mouse) is on
     this.mouse = [W / 2, H / 2];
     this.cursor = null;
     this.wantFullscreen = false;
@@ -4516,7 +4523,7 @@ class Game {
     this.paused = true;
     this.pauseT = 0;
     this.dino.held = false;               // let go of the dinosaur
-    this.stopJoystick();
+    this.fingers.clear();
     this.resumeBtn.show();
     this.homeBtn.show();
     this.audio.play("click");
@@ -4583,63 +4590,30 @@ class Game {
   }
 
   // ---------------------------------------------------------------- input
-  // ---------------------------------------------------------------- joystick
-  startJoystick(pos, id) {
-    this.joy = { id, base: pos, knob: pos };
-    this.dino.stick = null;
-  }
-
-  moveJoystick(pos) {
-    const [bx, by] = this.joy.base;
-    const dx = pos[0] - bx, dy = pos[1] - by;
-    const dist = Math.hypot(dx, dy);
-    const k = dist > JOY_R ? JOY_R / dist : 1;           // the bubble stays inside the ring
-    this.joy.knob = [bx + dx * k, by + dy * k];
-    const power = clamp((dist - 12) / (JOY_R * 0.6), 0, 1);  // tiny wobbles are ignored
-    this.dino.stick = power > 0 ? [dx / dist * power, dy / dist * power] : null;
-  }
-
-  stopJoystick() {
-    this.joy = null;
-    this.dino.stick = null;
-  }
-
-  drawJoystick(ctx, base, knob, alpha) {
-    const [bx, by] = base, [kx, ky] = knob;
+  /** One round arrow button, in the same blue, white and black as the game's other buttons. */
+  drawPadButton(ctx, b, pressed) {
+    if (!this._padArt) this._padArt = makePanel(PAD_R * 2, PAD_R * 2, PAD_R);
+    const size = PAD_R * 2 * (pressed ? 0.9 : 1);
     ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.beginPath();                                      // the big faint ring
-    ctx.arc(bx, by, JOY_R, 0, PI * 2);
-    ctx.fillStyle = "rgba(90,190,255,0.14)";
-    ctx.fill();
-    ctx.lineWidth = 8;
-    ctx.strokeStyle = "rgba(90,190,255,0.55)";
+    ctx.globalAlpha = pressed ? 1 : 0.82;   // a little see-through, so fruit stays visible
+    ctx.translate(b.x, b.y);
+    ctx.drawImage(this._padArt, -size / 2, -size / 2, size, size);
+    ctx.rotate(b.turn * PI / 2);
+    ctx.scale(size / (PAD_R * 2), size / (PAD_R * 2));
+    ctx.beginPath();                        // arrow pointing up, then turned
+    [[0, -34], [33, -1], [15, -1], [15, 30], [-15, 30], [-15, -1], [-33, -1]]
+      .forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.closePath();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = "#000";
     ctx.stroke();
-    ctx.beginPath();                                      // the blue bubble
-    ctx.arc(kx, ky, 62, 0, PI * 2);
-    ctx.fillStyle = "rgba(40,140,230,0.85)";
+    ctx.fillStyle = pressed ? "#ffa024" : "#2878f0";
     ctx.fill();
-    ctx.strokeStyle = "rgba(15,70,130,0.9)";
-    ctx.stroke();
-    ctx.fillStyle = "rgba(10,55,110,0.75)";               // four arrows
-    ctx.translate(kx, ky);
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.moveTo(0, -48);
-      ctx.lineTo(18, -28);
-      ctx.lineTo(8, -28);
-      ctx.lineTo(8, -12);
-      ctx.lineTo(-8, -12);
-      ctx.lineTo(-8, -28);
-      ctx.lineTo(-18, -28);
-      ctx.closePath();
-      ctx.fill();
-      ctx.rotate(PI / 2);
-    }
     ctx.restore();
   }
 
-  pointerDown(pos, isTouch, id) {
+  pointerDown(pos, id) {
     this.mouse = pos;
     if (this.trans) return;
     const win = this.activeWin();
@@ -4661,16 +4635,9 @@ class Game {
         (this.skinsBtn.click(pos) || this.shopBtn.click(pos) || this.settingsBtn.click(pos) || this.missionsBtn.click(pos))) return;
     if (this.scene === "play") {
       if (this.pauseBtn.click(pos)) return;
-      let started = false;
-      if (isTouch) {                        // finger: the joystick appears where you touch
-        if (this.dino.state === "alive" && !this.joy) {
-          this.startJoystick(pos, id);
-          started = true;
-        }
-      } else {
-        started = this.dino.tryGrab(pos);   // mouse: drag the dinosaur like before
-      }
-      if (started && !this.save.tutorial) {     // first move: the tutorial is done
+      const dir = this.dino.state === "alive" ? padAt(pos) : null;
+      if (dir) this.fingers.set(id, dir);
+      if ((dir || this.dino.tryGrab(pos)) && !this.save.tutorial) {     // first move: the tutorial is done
         this.save.tutorial = true;
         writeSave(this.save);
       }
@@ -4679,7 +4646,7 @@ class Game {
 
   pointerMove(pos, id) {
     this.mouse = pos;
-    if (this.joy && this.joy.id === id) this.moveJoystick(pos);
+    if (this.fingers.has(id)) this.fingers.set(id, padAt(pos));   // sliding from one button to another works
     const win = this.activeWin();
     if (win) win.pointerMove(pos);
   }
@@ -4690,7 +4657,7 @@ class Game {
   }
 
   pointerUp(isTouch, pos, id) {
-    if (this.joy && this.joy.id === id) this.stopJoystick();
+    this.fingers.delete(id);
     const win = this.activeWin();
     if (pos && win) win.pointerUp(pos);
     this.dino.held = false;
@@ -4788,7 +4755,7 @@ class Game {
       this.hitStop -= dt;
       dt *= 0.1;
     }
-    if (d.state !== "alive" && this.joy) this.stopJoystick();
+    d.pad = new Set(this.fingers.values());
     d.update(dt, this.mouse);
     this.foodPop += dt;
     this.levelPulse += dt;
@@ -5351,34 +5318,8 @@ class Game {
 
   /** First game ever: a finger shows how to drag the dinosaur. */
   drawTutorial(ctx) {
-    const d = this.dino;
-    const sx = d.x + 10, sy = d.y - 100;
-    const p = mod(this.t * 0.7, 1);
-    const m = easeInOut(clamp((p - 0.15) / 0.6, 0, 1));
-    if (IS_TOUCH) {                         // phones: show how the joystick works
-      const [jx, jy] = JOY_HOME;
-      if (this.joy) this.drawJoystick(ctx, this.joy.base, this.joy.knob, 1);
-      else this.drawJoystick(ctx, JOY_HOME, [jx + 80 * m, jy - 40 * m], 0.9);
-      const tip = fancyText("TOUCH AND SLIDE!", "title", 44, GOLD[0], GOLD[1], { outline: [20, 10, 40], outlinePx: 4, shadow: [0, 4], shadowAlpha: 120 });
-      drawCentered(ctx, tip, jx + 120, jy - 180);
-      return;
-    }
-    const hx = sx + 190 * m, hy = sy - 70 * m;
-    ctx.save();
-    ctx.setLineDash([10, 10]);
-    ctx.strokeStyle = "rgba(255,255,255,0.8)";
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    ctx.lineTo(sx + 190, sy - 70);
-    ctx.stroke();
-    ctx.restore();
-    if (p < 0.2) strokeCircle(ctx, [255, 255, 255], sx, sy, 14 + p * 120, 4);     // the press
-    fillCircle(ctx, [0, 0, 0], hx, hy, 23);
-    fillCircle(ctx, [255, 236, 210], hx, hy, 19);
-    fillCircle(ctx, [255, 255, 255], hx - 5, hy - 6, 6);
-    const txt = fancyText("DRAG THE DINO!", "title", 44, GOLD[0], GOLD[1], { outline: [20, 10, 40], outlinePx: 4, shadow: [0, 4], shadowAlpha: 120 });
-    drawCentered(ctx, txt, clamp(d.x + 90, 200, W - 200), clamp(d.y - 260, 150, H - 100), 1 + 0.04 * Math.sin(this.t * 5));
+    const txt = fancyText("USE THE ARROWS!", "title", 44, GOLD[0], GOLD[1], { outline: [20, 10, 40], outlinePx: 4, shadow: [0, 4], shadowAlpha: 120 });
+    drawCentered(ctx, txt, W / 2, 440, 1 + 0.04 * Math.sin(this.t * 5));
   }
 
   /** Small counter in the top left: fruit + "12 / 35" (fruits needed for the next level). */
@@ -5491,9 +5432,8 @@ class Game {
       this.drawHud(ctx);
       this.drawFloatTexts(ctx);
       this.drawBanner(ctx);
-      if (IS_TOUCH && this.scene === "play" && !this.paused && this.dino.state === "alive" && this.save.tutorial) {
-        if (this.joy) this.drawJoystick(ctx, this.joy.base, this.joy.knob, 1);
-        else this.drawJoystick(ctx, JOY_HOME, JOY_HOME, 0.5);
+      if (this.scene === "play" && !this.paused && this.dino.state === "alive") {
+        for (const b of PAD_BUTTONS) this.drawPadButton(ctx, b, this.dino.pad.has(b.dir));
       }
       this.restartBtn.draw(ctx);
       this.winBtn.draw(ctx);
@@ -5592,7 +5532,7 @@ async function main() {
     e.preventDefault();
     audio.unlock();
     try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-    if (e.button === 0 || e.pointerType !== "mouse") game.pointerDown(toGame(e), e.pointerType !== "mouse", e.pointerId);
+    if (e.button === 0 || e.pointerType !== "mouse") game.pointerDown(toGame(e), e.pointerId);
   });
   canvas.addEventListener("pointermove", e => game.pointerMove(toGame(e), e.pointerId));
   const release = e => {
@@ -5609,7 +5549,7 @@ async function main() {
   }, { passive: false });
   const MOVE_KEYS = ["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"];
   window.addEventListener("keydown", e => {
-    const k = e.key.toLowerCase();
+    const k = keyName(e);
     if (MOVE_KEYS.includes(k) && !e.ctrlKey && !e.metaKey && !e.altKey) {
       KEYS_DOWN.add(k);
       if (k.startsWith("arrow")) e.preventDefault();      // stop the page from scrolling
@@ -5619,8 +5559,8 @@ async function main() {
     else if (e.key === "Escape") game.onEscape();
     audio.unlock();
   });
-  window.addEventListener("keyup", e => KEYS_DOWN.delete(e.key.toLowerCase()));
-  window.addEventListener("blur", () => KEYS_DOWN.clear());   // no stuck keys when you click away
+  window.addEventListener("keyup", e => KEYS_DOWN.delete(keyName(e)));
+  window.addEventListener("blur", () => { KEYS_DOWN.clear(); game.fingers.clear(); });   // no stuck keys when you click away
   // switching to another tab or app pauses the game
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {

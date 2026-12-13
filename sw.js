@@ -1,7 +1,7 @@
 // Lets THE DINO be installed and played without internet.
 // It always tries the internet first, so your updates show up.
-const CACHE = "the-dino-v1";
-const FILES = ["./", "index.html", "game.js", "manifest.json", "icon-192.png", "icon-512.png"];
+const CACHE = "the-dino-v2";
+const FILES = ["./", "index.html", "game.js", "manifest.json", "icon-192.png", "icon-512.png", "icon-maskable-512.png"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)));
